@@ -1,0 +1,151 @@
+blueprint:
+  name: piFlight watchlist alert
+  description: >-
+    A phone notification when piFlight spots a plane on its watchlist (piFlight's dashboard: Settings → Watchlist).
+    piFlight does the matching, so this only decides who hears about it and when. The notification says what
+    matched, where the plane is and where it's going, shows its photo from Planespotters.net when there is one,
+    and opens the plane on a live map when tapped.
+  domain: automation
+  author: piFlight
+  source_url: https://github.com/s1dave-web/piFlight-v2/blob/main/blueprints/piflight_watchlist.yaml
+  homeassistant:
+    min_version: "2026.7.0"
+  input:
+    source:
+      name: piFlight
+      icon: mdi:binoculars
+      input:
+        watch_entity:
+          name: piFlight's watchlist
+          description: The "Watchlist" event of your piFlight (event.piflight_watchlist).
+          selector:
+            entity:
+              domain: event
+              integration: mqtt
+        kinds:
+          name: Alert me for
+          description: Which kinds of match send a notification.
+          default: [type, registration, callsign, airline, hex, emergency, military, new_type]
+          selector:
+            select:
+              multiple: true
+              options:
+                - label: Aircraft types on the list
+                  value: type
+                - label: Registrations on the list
+                  value: registration
+                - label: Callsigns on the list
+                  value: callsign
+                - label: Airlines on the list
+                  value: airline
+                - label: ICAO hex addresses on the list
+                  value: hex
+                - label: Emergencies
+                  value: emergency
+                - label: Military planes
+                  value: military
+                - label: Something new (a type not seen for 30 days)
+                  value: new_type
+    who:
+      name: Who hears about it
+      icon: mdi:cellphone-message
+      input:
+        phones:
+          name: Phones
+          description: Phones with the Home Assistant app.
+          selector:
+            device:
+              integration: mobile_app
+              multiple: true
+        include_photo:
+          name: Show the plane's photo
+          default: true
+          selector:
+            boolean: {}
+    quiet:
+      name: Quiet hours
+      icon: mdi:sleep
+      collapsed: true
+      input:
+        quiet_start:
+          name: Quiet from
+          description: No notifications from this time... (the same time in both boxes means never quiet)
+          default: "00:00:00"
+          selector:
+            time: {}
+        quiet_end:
+          name: Quiet until
+          default: "00:00:00"
+          selector:
+            time: {}
+        emergencies_anyway:
+          name: Emergencies even in quiet hours
+          default: true
+          selector:
+            boolean: {}
+
+mode: queued
+max: 10
+max_exceeded: silent
+
+variables:
+  watch_entity: !input watch_entity
+  phones: !input phones
+  include_photo: !input include_photo
+  quiet_start: !input quiet_start
+  quiet_end: !input quiet_end
+  emergencies_anyway: !input emergencies_anyway
+  kind: "{{ state_attr(watch_entity, 'event_type') }}"
+  label: "{{ state_attr(watch_entity, 'label') or 'A plane' }}"
+  where: "{{ state_attr(watch_entity, 'where') or '' }}"
+  heading: >-
+    {% if kind == 'emergency' %}Emergency nearby{% elif where == 'overhead' %}Overhead now{%
+    elif where == 'approaching' %}Heading this way{% else %}Nearby{% endif %}
+  details: >-
+    {% set a = state_attr(watch_entity, 'airline') %}{% set cs = state_attr(watch_entity, 'callsign') %}{%
+    set ac = state_attr(watch_entity, 'aircraft') %}{% set route = state_attr(watch_entity, 'route') %}{%
+    set d = state_attr(watch_entity, 'distance') %}{% set alt = state_attr(watch_entity, 'altitude') %}{%
+    set mins = state_attr(watch_entity, 'closest_minutes') %}{%
+    set who = [a, cs or state_attr(watch_entity, 'registration')] | select | join(' ') %}{{ who or ac or 'A plane' }}{%
+    if ac and who %}, {{ ac }}{% endif %}{% if route %} ({{ route }}){% endif %}{%
+    if d is not none %}, {{ d | round(0) | int }} {{ state_attr(watch_entity, 'units') }} {{
+    state_attr(watch_entity, 'direction') }}{% endif %}{% if alt %} at {{ '{:,}'.format(alt | int) }} ft{% endif %}{%
+    if mins is not none and where == 'approaching' %}, closest in {{ mins }} min{% endif %}.{%
+    if state_attr(watch_entity, 'squawk') in ['7500', '7600', '7700'] %} Squawking {{
+    state_attr(watch_entity, 'squawk') }}.{% endif %}
+  photo: "{{ (state_attr(watch_entity, 'photo') or '') if include_photo else '' }}"
+  credit: "{{ state_attr(watch_entity, 'photographer') or '' }}"
+  link: "{{ state_attr(watch_entity, 'track_url') or '' }}"
+  extras: >-
+    {% set d = {'tag': 'piflight-watch-' ~ (state_attr(watch_entity, 'hex') or label), 'group': 'piflight'} %}{%
+    if link %}{% set d = dict(d, url=link, clickAction=link) %}{% endif %}{%
+    if photo %}{% set d = dict(d, image=photo) %}{% endif %}{{ d }}
+
+triggers:
+  - trigger: event.received
+    target:
+      entity_id: !input watch_entity
+    options:
+      event_type: !input kinds
+
+conditions:
+  - condition: or
+    conditions:
+      - "{{ quiet_start == quiet_end }}"
+      - "{{ kind == 'emergency' and emergencies_anyway }}"
+      - condition: not
+        conditions:
+          - condition: time
+            after: !input quiet_start
+            before: !input quiet_end
+
+actions:
+  - repeat:
+      for_each: "{{ phones }}"
+      sequence:
+        - action: "notify.mobile_app_{{ device_attr(repeat.item, 'name') | slugify }}"
+          continue_on_error: true
+          data:
+            title: "{{ heading }}: {{ label }}"
+            message: "{{ details }}{% if photo and credit %} Photo: {{ credit }} / Planespotters.net{% endif %}"
+            data: "{{ extras }}"
